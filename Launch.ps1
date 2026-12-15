@@ -7,7 +7,7 @@ try {
     $logFile=Join-Path $logDir ('startup-'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,6)+'.log')
     Start-Transcript -LiteralPath $logFile | Out-Null; $started=$true
     Write-Host "启动日志：$logFile"
-    foreach ($name in @('BackupDeployUI.ps1','GuiWorker.ps1','DiskDeploy.ps1','FilteredVhdx.ps1','SelectionUI.ps1','AutoDetectUI.ps1','DependencyScan.ps1')) {
+    foreach ($name in @('BackupDeployUI.ps1','GuiWorker.ps1','DiskDeploy.ps1','FilteredVhdx.ps1','FastWim.ps1','WorkflowUX.ps1','SelectionUI.ps1','AutoDetectUI.ps1','DependencyScan.ps1')) {
         if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name))) { throw "缺少 $name，请先完整解压工具包，不要在压缩包内直接运行。" }
     }
     $id=[Security.Principal.WindowsIdentity]::GetCurrent()

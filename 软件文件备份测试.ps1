@@ -1,5 +1,6 @@
 ﻿$ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'DiskDeploy.ps1') -Mode Library
+. (Join-Path $PSScriptRoot 'WorkflowUX.ps1')
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'GuiWorker.ps1'),[ref]$null,[ref]$null)
 $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Backup-SelectedFiles'},$true)
 . ([scriptblock]::Create($fn.Extent.Text))

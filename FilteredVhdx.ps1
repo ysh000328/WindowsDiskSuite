@@ -92,12 +92,14 @@ function Backup-FilteredVhdx($Root,[string[]]$Volumes) {
                 $exclusions=@(Resolve-CaptureExclusions $link $letter @($script:Config.DataExcludes))
                 Write-CaptureConfig $link @($exclusions | ForEach-Object MountedPath) $captureConfig ([bool]$script:Config.ExcludeExcel)
                 $captureLog=Join-Path $stage ('capture-'+$letter+'.log')
+                $captureTimer=[Diagnostics.Stopwatch]::StartNew()
                 try {
                     Native 'dism.exe' @('/Capture-Image',('/CaptureDir:'+$link+'\'),('/ImageFile:'+$wim),('/Name:Filtered-'+$letter),'/Compress:fast','/CheckIntegrity','/Verify','/EA',('/ScratchDir:'+$scratch),('/ConfigFile:'+$captureConfig),('/LogPath:'+$captureLog))
                 } catch {
                     if ((Test-Path -LiteralPath $captureLog) -and (Select-String -LiteralPath $captureLog -Pattern '0x80070070|磁盘空间不足' -Quiet)) { throw "捕获卷 $letter 时磁盘空间不足。DISM 工作目录为 $scratch，请增加备份盘可用空间后续做。已完成卷保留。日志：$captureLog" }
                     throw
                 }
+                Write-PerfStage ('过滤VHDX '+$letter+' 捕获WIM') $captureTimer
                 $image=Get-WindowsImage -ImagePath $wim -Index 1
                 $targetLetter=[IO.Path]::GetPathRoot($Root).Substring(0,1)
                 if ((Get-Volume -DriveLetter $targetLetter).SizeRemaining -lt ([long]$image.ImageSize+1GB)) { throw '捕获后剩余空间不足以生成 VHDX，请保留日志并更换空间充足的备份位置。' }
@@ -118,7 +120,9 @@ function Backup-FilteredVhdx($Root,[string[]]$Volumes) {
                 New-Item -ItemType Directory -Path $mount | Out-Null
                 $partition | Add-PartitionAccessPath -AccessPath ($mount+'\')
                 $accessAdded=$true
+                $applyTimer=[Diagnostics.Stopwatch]::StartNew()
                 Native 'dism.exe' @('/Apply-Image',('/ImageFile:'+$wim),'/Index:1',('/ApplyDir:'+$mount+'\'),'/CheckIntegrity','/Verify','/EA',('/ScratchDir:'+$scratch),('/LogPath:'+(Join-Path $stage ('apply-'+$letter+'.log'))))
+                Write-PerfStage ('过滤VHDX '+$letter+' WIM应用到VHDX') $applyTimer
                 if ($letter -eq $env:SystemDrive.Substring(0,1) -and !(Test-Path -LiteralPath (Join-Path $mount 'Windows\System32\Config\SYSTEM'))) { throw '生成的系统卷缺少 SYSTEM 注册表文件。' }
                 foreach ($excluded in $exclusions) {
                     $relative=$excluded.MountedPath.Substring($link.Length).TrimStart('\')
@@ -131,7 +135,9 @@ function Backup-FilteredVhdx($Root,[string[]]$Volumes) {
                 $final=Join-Path $imageRoot ('Volume-'+$letter+'.vhdx')
                 if (Test-Path -LiteralPath $final) { throw '输出 VHDX 已存在，拒绝覆盖。' }
                 Move-Item -LiteralPath $vhdx -Destination $final
+                $digestTimer=[Diagnostics.Stopwatch]::StartNew()
                 $manifest.Volumes+=@{Letter=$letter;File=[IO.Path]::GetFileName($final);SHA256=(Get-FileHash -LiteralPath $final).Hash;ImageBytes=[long]$image.ImageSize;Status='Complete'}
+                Write-PerfStage ('过滤VHDX '+$letter+' SHA256') $digestTimer
                 Json-Write $manifest $manifestPath
                 # This scratch WIM already excluded the data; remove only the exact task-owned file.
                 Remove-Item -LiteralPath $wim -Force

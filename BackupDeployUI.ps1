@@ -6,9 +6,10 @@ Add-Type -AssemblyName System.Drawing
 $Root=$PSScriptRoot
 . (Join-Path $Root 'SelectionUI.ps1')
 . (Join-Path $Root 'AutoDetectUI.ps1')
+. (Join-Path $Root 'WorkflowUX.ps1')
 $script:Selections=@{Software=@();RuntimeFiles=@();RuntimeVersions=@()}
 $script:Task=$null; $script:LogPath=$null; $script:StatusPath=$null; $script:LastText=''; $script:DiskItems=@()
-$script:TaskStarted=$null; $script:TaskFinished=$null
+$script:TaskStarted=$null; $script:TaskFinished=$null; $script:LastReadyPackage=$null
 function Update-TaskTiming {
     if (!$script:TaskStarted) { $timing.Text='开始时间：—    结束时间：—    耗时：—'; return }
     $end=[DateTimeOffset]::Now
@@ -84,21 +85,26 @@ function Start-JobUI($Action,$Settings) {
     $workerWindowStyle=if ($Action -eq 'Deploy') { 'Normal' } else { 'Hidden' }
     $script:Task=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -WindowStyle $workerWindowStyle -PassThru -ArgumentList @('-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',('"'+$worker+'"'),'-ConfigPath',('"'+$config+'"'))
     $script:TaskStarted=$launchTime; $script:TaskFinished=$null; Update-TaskTiming
-    $tabs.Enabled=$false; $progress.Style='Marquee'; $status.Text='正在运行，请勿关闭窗口或拔出硬盘。部署任务校验完成后将弹出最终确认窗口。'
+    $useReady.Enabled=$false; $openOutput.Enabled=$false
+    $tabs.Enabled=$false; $progress.Style='Marquee'; $status.Text=if ($Action -eq 'Deploy') { '正在校验，请勿拔盘。校验通过后才会弹出最终确认。' } else { '正在运行，请勿关闭窗口或拔出硬盘。' }
     $timer.Start()
 }
 $form=[Windows.Forms.Form]::new(); $form.Text='系统备份与硬盘部署'; $form.Size=[Drawing.Size]::new(1130,940); $form.MinimumSize=[Drawing.Size]::new(920,700); $form.StartPosition='CenterScreen'; $form.Font=[Drawing.Font]::new('Microsoft YaHei UI',9)
 $form.Add_Shown({ $form.WindowState='Normal'; $form.BringToFront(); $form.Activate() })
-$layout=[Windows.Forms.TableLayoutPanel]::new(); $layout.Dock='Fill'; $layout.ColumnCount=1; $layout.RowCount=6
-foreach ($height in @(46,0,32,210,34,48)) { if ($height -eq 0) { $layout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Percent,100)) | Out-Null } else { $layout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Absolute,$height)) | Out-Null } }
+$layout=[Windows.Forms.TableLayoutPanel]::new(); $layout.Dock='Fill'; $layout.ColumnCount=1; $layout.RowCount=7
+foreach ($height in @(46,0,32,190,40,40,45)) { if ($height -eq 0) { $layout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Percent,100)) | Out-Null } else { $layout.RowStyles.Add([Windows.Forms.RowStyle]::new([Windows.Forms.SizeType]::Absolute,$height)) | Out-Null } }
 $form.Controls.Add($layout)
-$header=New-Label '① 备份当前电脑  →  ② 从备份准备部署包  →  ③ 将部署包写入新硬盘（在当前 Windows 中操作，无需启动 U 盘）'
+$header=New-Label '① 系统备份    ② 准备部署包（直出 WIM 可跳过）    ③ 只读验包 / 人工确认后写入新硬盘'
 $layout.Controls.Add($header,0,0)
 $tabs=[Windows.Forms.TabControl]::new(); $tabs.Dock='Fill'; $layout.Controls.Add($tabs,0,1)
 $progress=[Windows.Forms.ProgressBar]::new(); $progress.Dock='Fill'; $layout.Controls.Add($progress,0,2)
 $log=[Windows.Forms.TextBox]::new(); $log.Dock='Fill'; $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Both'; $log.WordWrap=$false; $log.Font=[Drawing.Font]::new('Consolas',9); $layout.Controls.Add($log,0,3)
 $status=New-Label '就绪。日志显示实际工具进度；进度条表示任务正在运行，不代表整体百分比。'; $layout.Controls.Add($status,0,4)
 $timing=New-Label ''; $timing.Dock='Fill'; $layout.Controls.Add($timing,0,5); Update-TaskTiming
+$actions=[Windows.Forms.FlowLayoutPanel]::new(); $actions.Dock='Fill'; $actions.WrapContents=$false
+$useReady=New-Button '把本次部署包带入③'; $useReady.Enabled=$false
+$openOutput=New-Button '打开本次输出目录'; $openOutput.Enabled=$false
+$actions.Controls.AddRange(@($useReady,$openOutput)); $layout.Controls.Add($actions,0,6)
 
 $b=New-Page '① 系统备份'
 Add-Row $b (New-Label '可单独备份选定软件和环境文件；若需要生成可启动系统部署包，还需勾选完整系统镜像。备份前请关闭软件。')
@@ -111,18 +117,24 @@ $selectSoftware.Add_Click({
     if ($selection) {
         $script:Selections=$selection
         $selectionSummary.Text=('已选：{0} 个软件/配置目录，{1} 项环境文件，排除 {2} 个数据路径。' -f $selection.Software.Count,$selection.RuntimeFiles.Count,$selection.DataExcludes.Count)
+        if ($selection.ExcludeExcel) { $selectionSummary.Text+=' 已启用全局 Excel / CSV 排除。' }
         if ($selection.SoftwareOnly) { $image.Checked=$false }
         $image.Enabled=$true
     }
 })
 $image=New-Check '同时创建完整系统镜像（生成可启动部署包时需要，包含整个系统卷）' $false; Add-Row $b $image
 $filteredVhdx=New-Check '生成过滤后的 VHDX（排除指定数据目录和已勾选的表格类型）' $true; Add-Row $b $filteredVhdx
+$directWim=New-Check '加速：从快照直出 WIM 部署包（跳过第②步，不生成 VHDX）'; Add-Row $b $directWim
+$directWim.Enabled=$image.Checked; $filteredVhdx.Enabled=$image.Checked
+$directWim.Add_CheckedChanged({ if ($directWim.Checked) { $filteredVhdx.Checked=$false } })
+$filteredVhdx.Add_CheckedChanged({ if ($filteredVhdx.Checked) { $directWim.Checked=$false } })
 Add-Row $b (New-Label '以下仅用于完整镜像的额外卷，不代表逐个选择软件。软件在 D 盘时请包含 D；目标盘不能同时备份。')
 $volumes=[Windows.Forms.CheckedListBox]::new(); $volumes.Dock='Top'; $volumes.Height=72; $volumes.CheckOnClick=$true; $volumes.Enabled=$image.Checked; Add-Row $b $volumes
-$image.Add_CheckedChanged({ $volumes.Enabled=$image.Checked })
+$image.Add_CheckedChanged({ $volumes.Enabled=$image.Checked; $directWim.Enabled=$image.Checked; $filteredVhdx.Enabled=$image.Checked })
 $drivers=New-Check '单独导出第三方 INF 驱动' $false; Add-Row $b $drivers
+$fastHash=New-Check '加快独立文件校验：普通路径锁定后计算一次 SHA256（不影响镜像校验）' $false; Add-Row $b $fastHash
 $environment=New-Check '单独保存环境变量与 Windows 功能清单（变量可能含密钥，请保护备份盘）' $true; Add-Row $b $environment
-Add-Row $b (New-Label '过滤 VHDX 从只读快照筛选生成，程序图片保留；输出每卷独立 VHDX，使用本工具准备部署包。取消过滤选项时使用原有完整备份流程。')
+Add-Row $b (New-Label '过滤 VHDX 从只读快照筛选生成，程序图片保留；输出每卷独立 VHDX，使用本工具准备部署包。仅当两种格式均不勾选时，使用原有 WindowsImageBackup 流程。直出 WIM 仍按所选卷、数据排除和表格设置捕获。')
 $backupButton=New-Button '开始备份'; Add-Row $b $backupButton
 $resumeBackup=New-Button '选择已有备份，继续生成 VHDX（跳过文件复制）'; Add-Row $b $resumeBackup
 $resumeBackup.Add_Click({
@@ -136,7 +148,7 @@ $resumeBackup.Add_Click({
 })
 $backupButton.Add_Click({ try {
     Assert-FolderSelection $backupPath.Box '备份保存位置' '选择 NTFS 备份盘上的已有文件夹。创建系统镜像时，备份盘须与所有待备份卷分属不同物理硬盘。'
-    Start-JobUI 'Backup' @{Destination=$backupPath.Box.Text;SystemImage=$image.Checked;FilteredVhdx=$filteredVhdx.Checked;Drivers=$drivers.Checked;Environment=$environment.Checked;Volumes=@($volumes.CheckedItems | ForEach-Object { ([string]$_).Substring(0,2) });Software=$script:Selections.Software;RuntimeFiles=$script:Selections.RuntimeFiles;RuntimeVersions=$script:Selections.RuntimeVersions;DependencyReports=$script:Selections.DependencyReports;DataExcludes=$script:Selections.DataExcludes;SoftwareOnly=(!$image.Checked -and $script:Selections.SoftwareOnly);ExcludeExcel=$script:Selections.ExcludeExcel}
+    Start-JobUI 'Backup' @{Destination=$backupPath.Box.Text;SystemImage=$image.Checked;FilteredVhdx=$filteredVhdx.Checked;DirectWim=$directWim.Checked;FastSelectedHash=$fastHash.Checked;Drivers=$drivers.Checked;Environment=$environment.Checked;Volumes=@($volumes.CheckedItems | ForEach-Object { ([string]$_).Substring(0,2) });Software=$script:Selections.Software;RuntimeFiles=$script:Selections.RuntimeFiles;RuntimeVersions=$script:Selections.RuntimeVersions;DependencyReports=$script:Selections.DependencyReports;DataExcludes=$script:Selections.DataExcludes;SoftwareOnly=(!$image.Checked -and $script:Selections.SoftwareOnly);ExcludeExcel=$script:Selections.ExcludeExcel}
 } catch { Error-Box $_.Exception.Message } })
 
 $p=New-Page '② 准备部署包'
@@ -192,7 +204,24 @@ $prepareButton.Add_Click({ try {
 $d=New-Page '③ 写入新硬盘'
 $warning=New-Label '本页将删除目标硬盘全部分区和数据。只支持 UEFI/GPT x64；不保证跨硬件启动和软件激活。'; $warning.ForeColor=[Drawing.Color]::DarkRed; Add-Row $d $warning
 $deployPath=Path-Row '选择部署包'; Add-Row $d $deployPath.Panel
-$deployPath.Button.Add_Click({ Select-Folder $deployPath.Box '选择包含 deploy.json 和 WIM 的文件夹' })
+$deployPath.Button.Add_Click({ Select-Folder $deployPath.Box '选择部署包或直出 WIM 的 SystemBackup 目录' })
+$useReady.Add_Click({ try {
+    $deployPath.Box.Text=Resolve-DeployFolder $script:LastReadyPackage
+    foreach ($item in @($diskList.SelectedItems)) { $item.Selected=$false }
+    $tabs.SelectedIndex=2
+} catch { Error-Box $_.Exception.Message } })
+$openOutput.Add_Click({ try {
+    $path=$script:LastOutputFolder
+    if (!(Test-Path -LiteralPath $path -PathType Container)) { throw '输出目录已移动或备份盘未连接。' }
+    Start-Process -FilePath explorer.exe -ArgumentList ('"'+$path+'"') | Out-Null
+} catch { Error-Box $_.Exception.Message } })
+$verifyButton=New-Button '只读校验部署包（不选择、不写入硬盘）'; Add-Row $d $verifyButton
+$verifyButton.Add_Click({ try {
+    Assert-FolderSelection $deployPath.Box '选择部署包' '选择部署包或直出 WIM 的 SystemBackup 目录。'
+    $package=Resolve-DeployFolder $deployPath.Box.Text
+    $deployPath.Box.Text=$package
+    Start-JobUI 'Verify' @{Package=$package}
+} catch { Error-Box $_.Exception.Message } })
 $diskRow=[Windows.Forms.FlowLayoutPanel]::new(); $diskRow.Dock='Top'; $diskRow.AutoSize=$true
 $refresh=New-Button '刷新磁盘列表'; $diskRow.Controls.Add($refresh); Add-Row $d $diskRow
 $diskList=[Windows.Forms.ListView]::new(); $diskList.Dock='Top'; $diskList.Height=140; $diskList.View='Details'; $diskList.FullRowSelect=$true; $diskList.MultiSelect=$false
@@ -204,10 +233,11 @@ $deployButton=New-Button '校验并查看部署计划…'; Add-Row $d $deployBut
 $deployButton.Add_Click({ try {
     if ($diskList.SelectedItems.Count -ne 1) { throw '请选择目标物理硬盘。' }
     Assert-FolderSelection $deployPath.Box '选择部署包' '选择包含 deploy.json 和 WIM 文件的部署包目录。'
-    if (!(Test-Path -LiteralPath (Join-Path $deployPath.Box.Text 'deploy.json') -PathType Leaf)) { throw '请选择有效部署包。' }
+    $package=Resolve-DeployFolder $deployPath.Box.Text
+    $deployPath.Box.Text=$package
     $disk=$diskList.SelectedItems[0].Tag
     if ($disk.IsBoot -or $disk.IsSystem) { throw '不能选择当前系统/启动盘。' }
-    Start-JobUI 'Deploy' @{Package=$deployPath.Box.Text;TargetNumber=[int]$disk.Number;TargetUniqueId=[string]$disk.UniqueId;TargetSize=[long]$disk.Size;ExtraDrivers=$driverPath.Box.Text}
+    Start-JobUI 'Deploy' @{Package=$package;TargetNumber=[int]$disk.Number;TargetUniqueId=[string]$disk.UniqueId;TargetSize=[long]$disk.Size;ExtraDrivers=$driverPath.Box.Text}
 } catch { Error-Box $_.Exception.Message } })
 function Refresh-Inventory {
     $diskList.Items.Clear(); $volumes.Items.Clear()
@@ -244,7 +274,23 @@ $timer.Add_Tick({
             $timer.Stop(); $tabs.Enabled=$true; $progress.Style='Blocks'; $progress.Value=0
             $result=$null; if (Test-Path -LiteralPath $script:StatusPath) { $result=Get-Content -LiteralPath $script:StatusPath -Raw -Encoding UTF8 | ConvertFrom-Json }
             if ($result -and $result.Finished) { $script:TaskFinished=[DateTimeOffset]::Parse($result.Finished); Update-TaskTiming }
-            if ($result -and $result.Status -eq 'Complete') { $status.Text='任务完成。请查看日志中的输出目录；写入硬盘完成仍需装机验证。' }
+            $script:LastReadyPackage=$null; $script:LastOutputFolder=$null
+            if ($result -and $result.Status -in @('Complete','Partial')) {
+                if ($result.PackageFolder) {
+                    try { $script:LastReadyPackage=Resolve-DeployFolder $result.PackageFolder }
+                    catch { $log.AppendText(("`r`n部署包暂不可用："+$_.Exception.Message)) }
+                }
+                if ($result.BackupFolder -and (Test-Path -LiteralPath $result.BackupFolder -PathType Container)) { $script:LastOutputFolder=$result.BackupFolder }
+                elseif ($script:LastReadyPackage) { $script:LastOutputFolder=$script:LastReadyPackage }
+            }
+            $useReady.Enabled=[bool]$script:LastReadyPackage
+            $openOutput.Enabled=[bool]$script:LastOutputFolder
+            if ($result -and $result.Status -eq 'Complete') {
+                if ($result.Action -eq 'Verify') { $status.Text='只读校验通过。没有写入硬盘。' }
+                elseif ($result.Action -eq 'Deploy') { $status.Text='写入完成，仍需装机或在隔离环境验证启动。' }
+                elseif ($script:LastReadyPackage) { $status.Text='部署包已就绪。可点「把本次部署包带入③」，不会开始写盘。' }
+                else { $status.Text='任务完成。可点「打开本次输出目录」。' }
+            }
             elseif ($result -and $result.Status -eq 'Partial') { $status.Text='镜像步骤完成，但独立文件备份存在失败或未完成校验。请查看 backup.json 及任务日志。' }
             else { $status.Text='任务未完成或已取消，请查看日志。'; if ($result.Error) { $log.AppendText("`r`n错误：$($result.Error)") } }
         }

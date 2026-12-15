@@ -48,6 +48,10 @@ function Safe-ImagePath($Root,$Relative) {
     if ($Relative -notmatch '^volume-[0-9]{2}\.wim$') { throw '部署包文件名不合法。' }
     Join-Path $Root $Relative
 }
+function Write-PerfStage($Stage,[Diagnostics.Stopwatch]$Timer) {
+    $Timer.Stop()
+    Write-Host ('[耗时] {0}: {1:F2} 秒' -f $Stage,$Timer.Elapsed.TotalSeconds)
+}
 function Required-GB([long]$Bytes,[bool]$Windows) {
     $minimum=8; if ($Windows) { $minimum=64 }
     return [int][math]::Max($minimum,[math]::Ceiling(($Bytes*1.25+8GB)/1GB))
@@ -67,20 +71,27 @@ function Protected-Disks($Package) {
     @($numbers | Select-Object -Unique)
 }
 function Check-Package($Root) {
-    $m=Json-Read (Join-Path $Root 'deploy.json')
+    $manifestFile=Join-Path $Root 'deploy.json'
+    if ((Get-Item -LiteralPath $manifestFile -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '部署包清单不得是链接。' }
+    $m=Json-Read $manifestFile
     if ($m.Schema -ne 1 -or $m.Status -ne 'Complete' -or @($m.Volumes).Count -lt 1 -or @($m.Volumes).Count -gt 12) { throw '部署包未完成或格式不支持。' }
-    $letters=@{}
+    $letters=@{}; $files=@{}
     foreach ($v in $m.Volumes) {
         if ($v.Letter -notmatch '^[C-Z]$' -or $letters.ContainsKey($v.Letter)) { throw '部署包盘符配置无效或重复。' }
         $letters[$v.Letter]=$true
         $path=Safe-ImagePath $Root $v.File
+        if ($files.ContainsKey($v.File)) { throw '同一 WIM 不得分配给多个卷。' }; $files[$v.File]=$true
         if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少镜像：$path" }
+        if ((Get-Item -LiteralPath $path -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "部署镜像不得是链接：$($v.File)" }
         Write-Host "校验 $($v.File)，大文件需要时间……"
+        $verifyTimer=[Diagnostics.Stopwatch]::StartNew()
         if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $v.SHA256) { throw "镜像损坏：$($v.File)" }
         $info=Get-WindowsImage -ImagePath $path -Index 1
         if ([long]$info.ImageSize -ne [long]$v.ImageBytes) { throw 'WIM 大小信息与部署清单不符。' }
         if ($v.Letter -eq 'C' -and [string]$info.Architecture -notin @('9','amd64','x64')) { throw '当前工具仅支持 x64 Windows 镜像。' }
-        $v.RequiredGB=Required-GB ([long]$info.ImageSize) ($v.Letter -eq 'C')
+        $required=Required-GB ([long]$info.ImageSize) ($v.Letter -eq 'C')
+        $v | Add-Member -NotePropertyName RequiredGB -NotePropertyValue $required -Force
+        Write-PerfStage ('部署包 '+$v.Letter+' SHA256及元数据校验') $verifyTimer
     }
     if ($m.Volumes[0].Letter -ne 'C') { throw '第一项必须是 Windows 系统卷 C。' }
     return $m
@@ -350,14 +361,18 @@ function Prepare {
                 $captureLog=Join-Path $root ('capture-'+$i+'.log')
                 $argsCapture=@('/Capture-Image',('/ImageFile:'+$out),('/CaptureDir:'+$mount),('/Name:Volume-'+$source.Letter),'/Compress:fast','/CheckIntegrity','/Verify','/EA',('/LogPath:'+$captureLog))
                 if ($captureConfig) { $argsCapture+=('/ConfigFile:'+$captureConfig) }
+                $captureTimer=[Diagnostics.Stopwatch]::StartNew()
                 try { Native 'dism.exe' $argsCapture } catch {
                     $detail=''
                     if ($_.Exception.Message -match '退出码 225') { $detail='安全防护阻止读取被判定为病毒或潜在不受欢迎软件的文件。请查看日志定位文件，先处理或明确不纳入部署包；不要关闭防护或放行该文件。' }
                     throw "捕获卷 $($source.Letter) 失败：$($_.Exception.Message) $detail 专用日志：$captureLog。不能把失败包用于部署。"
                 }
+                Write-PerfStage ('准备部署包 '+$source.Letter+' 重新捕获WIM') $captureTimer
+                $digestTimer=[Diagnostics.Stopwatch]::StartNew()
                 $info=Get-WindowsImage -ImagePath $out -Index 1
                 if ([string]$info.Architecture -notin @('9','amd64','x64') -and $i -eq 1) { throw '仅支持 x64 Windows。' }
                 $m.Volumes+=[pscustomobject]@{Letter=$source.Letter;File=$file;ImageBytes=[long]$info.ImageSize;RequiredGB=(Required-GB $info.ImageSize ($i -eq 1));SHA256=(Get-FileHash -LiteralPath $out).Hash}
+                Write-PerfStage ('准备部署包 '+$source.Letter+' 元数据及SHA256') $digestTimer
                 Json-Write $m (Join-Path $root 'deploy.json')
             } finally {
                 if ($dataMount) { Unmount-DataVolume $dataMount }
@@ -366,6 +381,7 @@ function Prepare {
             }
         }
         $m.Status='Complete'; Json-Write $m (Join-Path $root 'deploy.json')
+        $script:ReadyPackage=$root
         Write-Host "部署包准备完成：$root" -ForegroundColor Green
     } catch { $m.Status='Failed'; Json-Write $m (Join-Path $root 'deploy.json'); throw }
     finally { Stop-Transcript | Out-Null }
@@ -399,7 +415,6 @@ function Map-OfflineLetters($WindowsRoot,$Mappings) {
 }
 function Deploy {
     $root=Folder '选择包含 deploy.json 和 volume-01.wim 的部署包文件夹'
-    $m=Check-Package $root
     Write-Host '该工具仅生成 UEFI/GPT 的 x64 Windows 启动盘；不会通用化系统或保证跨硬件激活。' -ForegroundColor Yellow
     $protected=@(Protected-Disks $root)
     Get-Disk | Select-Object Number,FriendlyName,SerialNumber,BusType,IsBoot,IsSystem,@{n='GiB';e={[math]::Round($_.Size/1GB,1)}} | Format-Table -AutoSize | Out-Host
@@ -407,6 +422,8 @@ function Deploy {
     if (![int]::TryParse($answer,[ref]$number)) { throw '磁盘编号无效。' }
     $disk=Get-Disk -Number $number; Check-Disk $disk $protected
     foreach ($p in @(Get-Partition -DiskNumber $number)) { if ($p.IsBoot -or $p.IsSystem) { throw '目标含活动系统分区，拒绝清空。' } }
+    # Cheap disk checks above reject invalid targets before the full image read.
+    $m=Check-Package $root
     $letters=@(Free-Letters @($m.Volumes.Letter))
     if ($letters.Count -lt ($m.Volumes.Count+1)) { throw '空闲临时盘符不足。' }
     $needed=316MB+1GB
@@ -454,7 +471,9 @@ function Deploy {
                 else { $partition=New-Partition -DiskNumber $number -Size ([long]$volume.RequiredGB*1GB) -DriveLetter $letter }
                 $partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel ('DEPLOY_'+$volume.Letter) -Confirm:$false | Out-Null
                 $apply=$letter+':\'
+                $applyTimer=[Diagnostics.Stopwatch]::StartNew()
                 Native 'dism.exe' @('/Apply-Image',('/ImageFile:'+(Safe-ImagePath $root $volume.File)),'/Index:1',('/ApplyDir:'+$apply),'/CheckIntegrity','/Verify','/EA')
+                Write-PerfStage ('部署 '+$volume.Letter+' 写盘及DISM校验') $applyTimer
                 $maps+=[pscustomobject]@{Letter=$volume.Letter;Temporary=$letter;PartitionNumber=$partition.PartitionNumber}
             }
             $windows=$maps[0].Temporary+':\'

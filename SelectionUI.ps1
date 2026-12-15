@@ -17,9 +17,9 @@ function Edit-SoftwareSelection($Current,[switch]$RenderOnly) {
     $selectionBar.Controls.AddRange(@($autoButton,$softwareOnly))
     $selectionBar.SetFlowBreak($softwareOnly,$true)
     $pictureHint=New-Label '图片数据请在「不备份的数据」页按文件夹排除，保留程序图片资源。'
-    $excludeExcel=New-Check '排除 Excel 表格' ([bool]$Current.ExcludeExcel)
+    $excludeExcel=New-Check '全局排除 Excel / CSV（可能包含配方或配置）' ([bool]$Current.ExcludeExcel)
     $selectionBar.Controls.AddRange(@($excludeExcel,$pictureHint))
-    $excludeExcel.Add_CheckedChanged({ if ($excludeExcel.Checked) { $softwareOnly.Checked=$true } })
+    # 文件类型排除与整机/仅软件模式独立，不隐式切换备份范围。
     $inner=[Windows.Forms.TabControl]::new(); $inner.Dock='Fill'; $outer.Controls.Add($inner,0,2)
     $lists=@{}
     foreach ($kind in @('Software','RuntimeFiles','DataExcludes')) {
